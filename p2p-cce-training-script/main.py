@@ -18,6 +18,9 @@ from eval import *
 from xlnet_train import *  # KEEP: provides training utilities
 from self_train import *
 
+# NOTE:
+# - EXPERIMENTS is used only for the fixed train/test mode (when --labeled-path is NOT provided).
+# - For leave-one-out mode (when --labeled-path IS provided), the number of runs is N = number of labeled courses.
 EXPERIMENTS = 4
 
 
@@ -68,16 +71,15 @@ if __name__ == "__main__":
     args = parser.parse_args(sys.argv[1:])
 
     # ============================================================
-    # 🔑 RoBERTa TOKENIZER (Professor-correct, REQUIRED)
+    # RoBERTa TOKENIZER
     # ============================================================
     MODEL_NAME = "roberta-base"
-
     tokenizer = AutoTokenizer.from_pretrained(
-        MODEL_NAME, add_prefix_space=True  # CRITICAL for RoBERTa token classification
+        MODEL_NAME, add_prefix_space=True  # important for RoBERTa token classification
     )
 
     # ----------------------------
-    # VALIDATION DATA
+    # VALIDATION DATA (dev_set)
     # ----------------------------
     sentences, labels = get_data(args.val_path, args.merge)
     validation_dataset = pd.DataFrame({"sentence": sentences, "word_labels": labels})
@@ -119,48 +121,65 @@ if __name__ == "__main__":
     if not (args.labeled_path or (args.test_path and args.train_path)):
         parser.error("Neither labeled nor test/train sets specified.")
 
+    # ============================================================
+    # Leave-one-out (7 runs) mode: when --labeled-path is provided
+    # - Test on one course X
+    # - Train on all courses except X
+    # - Dev stays fixed from --val-path
+    # ============================================================
     if args.labeled_path:
         sentences, labels = get_course_data(args.labeled_path, args.merge)
         course_list = list(sentences.keys())
-        exclude = [
-            (course_list[i], course_list[(i + 1) % 7]) for i in range(len(course_list))
-        ]
+        N = len(course_list)  # expected 7
 
-        val_block_datasetses = [
-            [
+        train_datasets = []
+        test_datasets = []
+
+        for i in range(N):
+            test_course = course_list[i]
+
+            # TEST = held-out course
+            test_datasets.append(
                 pd.DataFrame(
                     {
-                        "sentence": sentences[course][file],
-                        "word_labels": labels[course][file],
+                        "sentence": flatten(sentences[test_course]),
+                        "word_labels": flatten(labels[test_course]),
                     }
                 )
-                for file in sentences[course]
-            ]
-            for course, _ in exclude
-        ]
-
-        val_datasets = [
-            pd.DataFrame(
-                {
-                    "sentence": flatten(sentences[course]),
-                    "word_labels": flatten(labels[course]),
-                }
             )
-            for course, _ in exclude
-        ]
 
-        test_block_datasetses = val_block_datasetses
-        test_datasets = val_datasets
-
-        train_datasets = [
-            pd.DataFrame(
-                {
-                    "sentence": double_flatten(without_keys(sentences, {c1, c2})),
-                    "word_labels": double_flatten(without_keys(labels, {c1, c2})),
-                }
+            # TRAIN = all courses except test_course (true leave-one-out)
+            train_datasets.append(
+                pd.DataFrame(
+                    {
+                        "sentence": double_flatten(
+                            without_keys(sentences, {test_course})
+                        ),
+                        "word_labels": double_flatten(
+                            without_keys(labels, {test_course})
+                        ),
+                    }
+                )
             )
-            for c1, c2 in exclude
-        ]
+
+        # DEV = fixed dev_set loaded from args.val_path
+        val_datasets = [validation_dataset] * N
+
+        # These are kept for compatibility (not used later in this script's loop)
+        test_block_datasetses = [validation_block_datasets] * N
+        val_block_datasetses = [validation_block_datasets] * N
+
+        # For logging/saving, use course name per run
+        # (each run's test course)
+        course_list = [course_list[i] for i in range(N)]
+
+        print(
+            f"LOO mode: {N} runs (train on {N-1} courses, test on 1), dev=fixed dev_set"
+        )
+
+    # ============================================================
+    # Fixed split mode: when --train-path and --test-path are provided
+    # ============================================================
     else:
         sentences, labels = get_data(args.test_path, args.merge)
         test_dataset = pd.DataFrame({"sentence": sentences, "word_labels": labels})
@@ -181,12 +200,16 @@ if __name__ == "__main__":
         val_block_datasetses = [validation_block_datasets] * EXPERIMENTS
         course_list = [str(i + 1) for i in range(EXPERIMENTS)]
 
+        print(f"Fixed-split mode: {EXPERIMENTS} runs (repeated), dev=fixed dev_set")
+
     # ============================================================
     # TRAINING LOOP
     # ============================================================
     stats, p2p_stats, val_stats, p2p_val_stats = [], [], [], []
 
     for experiment_count in range(len(train_datasets)):
+        # Log which run/course we're testing on (helps CRC debugging)
+        print(f"\n===== RoBERTa TRAINING TRIAL {course_list[experiment_count]} =====")
 
         training_set = dataset(train_datasets[experiment_count], tokenizer, MAX_LEN)
         testing_set = dataset(test_datasets[experiment_count], tokenizer, MAX_LEN)
@@ -197,16 +220,18 @@ if __name__ == "__main__":
         validation_loader = DataLoader(validation_set, **valid_params)
 
         # ========================================================
-        # 🔥 RoBERTa MODEL (Professor-correct replacement)
+        # RoBERTa MODEL (drop-in replacement)
         # ========================================================
         model = AutoModelForTokenClassification.from_pretrained(
-            MODEL_NAME, num_labels=len(id2label), id2label=id2label, label2id=label2id
+            MODEL_NAME,
+            num_labels=len(id2label),
+            id2label=id2label,
+            label2id=label2id,
         )
         model.to(device)
 
         optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
 
-        print(f"\n===== RoBERTa TRAINING TRIAL {course_list[experiment_count]} =====")
         train_epochs(
             model, optimizer, training_loader, validation_loader, testing_loader, EPOCHS
         )
@@ -214,10 +239,10 @@ if __name__ == "__main__":
         # ----------------------------
         # Evaluation
         # ----------------------------
-        _, labels, preds, chunk_stats = valid(model, testing_loader)
+        _, labels_out, preds, chunk_stats = valid(model, testing_loader)
         stats.append(
             {
-                "bio": classification_report([labels], [preds], output_dict=True),
+                "bio": classification_report([labels_out], [preds], output_dict=True),
                 "chunk": chunk_stats,
                 "concept": eval_concepts(
                     model, [DataLoader(testing_set, **test_params)]
@@ -227,7 +252,10 @@ if __name__ == "__main__":
 
         if args.out:
             save_path = (
-                args.out / timestamp_str / "roberta" / course_list[experiment_count]
+                args.out
+                / timestamp_str
+                / "roberta"
+                / str(course_list[experiment_count])
             )
             save_path.mkdir(parents=True, exist_ok=True)
             model.save_pretrained(save_path)
